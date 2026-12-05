@@ -950,8 +950,15 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
+        // The probe drops after the buffer, including on a read error.
+        #[cfg(test)]
+        let _plain_payload;
         let bytes = if options & MEMORY_SOURCE == 0 {
             let mut data = vec![0; size];
+            #[cfg(test)]
+            {
+                _plain_payload = queue_tests::observe_plain_payload(data.len());
+            }
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
@@ -1238,6 +1245,226 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+    use std::cell::Cell;
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::Duration;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+
+    const MIB: usize = 1 << 20;
+
+    struct PayloadProbe {
+        live: Arc<AtomicUsize>,
+        hold: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    thread_local! {
+        static PAYLOAD_PROBE: Cell<Option<PayloadProbe>> = const { Cell::new(None) };
+    }
+
+    pub(super) struct LivePayload {
+        live: Arc<AtomicUsize>,
+        len: usize,
+    }
+
+    impl Drop for LivePayload {
+        fn drop(&mut self) {
+            self.live.fetch_sub(self.len, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn observe_plain_payload(len: usize) -> Option<LivePayload> {
+        let probe = PAYLOAD_PROBE.take()?;
+        let payload = LivePayload { live: probe.live, len };
+        payload.live.fetch_add(len, Ordering::Relaxed);
+        if let Some((allocated, resume)) = probe.hold {
+            // Dropping the controller on a failed assertion also releases the worker.
+            let _ = allocated.send(());
+            let _ = resume.recv();
+        }
+        Some(payload)
+    }
+
+    struct TestStatuses(Array);
+
+    impl TestStatuses {
+        fn new(count: u32) -> Self {
+            let mut array = std::ptr::null_mut();
+            assert_eq!(create_status_array(std::ptr::null(), count, std::ptr::null(), std::ptr::null(), &mut array), S_OK);
+            Self(array.cast())
+        }
+
+        fn submit(&self, lanes: &mut Lanes, index: u32, request: Request) {
+            add_ref_instance(self.0);
+            let status = Status { array: self.0, index, submitted: Stamp::now() };
+            status.entry().store(E_PENDING, Ordering::Release);
+            lanes.destinations.add(request.address_destination());
+            let mut lane = Lane::new(0, 8);
+            lane.unsubmitted.push(Command::Read(request, Some(Destination::Title)));
+            lane.unsubmitted.push(Command::Status(status));
+            let id = u64::from(index);
+            lanes.lanes.insert(id, lane);
+            lanes.submit(id);
+        }
+    }
+
+    impl Drop for TestStatuses {
+        fn drop(&mut self) {
+            release(self.0);
+        }
+    }
+
+    fn test_lanes() -> Lanes {
+        Lanes {
+            lanes: HashMap::new(), destinations: Default::default(), next_id: 0, next_seq: 0,
+            staged: 0, staging: (8 * MIB) as u64, starved: false,
+            clock: [0; 3], now: 0, lane_now: [0; 3],
+        }
+    }
+
+    fn test_request(source: *const c_void, offset: u64, destination: &mut [u8]) -> Request {
+        let size = u32::try_from(destination.len()).unwrap();
+        Request {
+            options: 0, destination: destination.as_mut_ptr().cast(), _page_offset: 0,
+            destination_size: size, source, offset, source_size: size, intermediate_size: 0,
+            tag: 0, name: std::ptr::null(),
+        }
+    }
+
+    fn patterned_file(sizes: &[usize], patterns: &[u8]) -> Instance<File> {
+        static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("larp-dstorage-{}-{id}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true).write(true).create_new(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(path).unwrap();
+        for (&size, &pattern) in sizes.iter().zip(patterns) {
+            file.write_all(&vec![pattern; size]).unwrap();
+        }
+        Instance {
+            base: Object::new("dstorage file", &FILE_VTABLE), refs: AtomicU32::new(1),
+            state: File { file, id: None },
+        }
+    }
+
+    fn run_with_probe(job: Job, probe: PayloadProbe) -> (Job, Result<(), HRESULT>) {
+        PAYLOAD_PROBE.set(Some(probe));
+        let result = execute(&job.request, job.into.as_ref()).map(drop);
+        PAYLOAD_PROBE.set(None);
+        (job, result)
+    }
+
+    fn check_bytes(request: &Request, expected: u8) {
+        // SAFETY: the owner retains the destination, and the request has completed.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(request.destination.cast::<u8>(), request.source_size as usize)
+        };
+        assert_eq!(bytes.iter().position(|&b| b != expected), None, "first differing byte");
+    }
+
+    fn check_file_batch(sizes: &[usize], first_read_fails: bool) {
+        let patterns = [0x13, 0xa9, 0x53];
+        let file = patterned_file(sizes, &patterns);
+        let source = std::ptr::from_ref(&file).cast();
+        let mut destinations: Vec<_> = sizes.iter().map(|&size| vec![0xcc; size]).collect();
+        let statuses = TestStatuses::new(sizes.len() as u32);
+        let mut lanes = test_lanes();
+        let mut offset = 0;
+        let requests: Vec<_> = destinations.iter_mut().enumerate().map(|(index, bytes)| {
+            // Read the file's last byte and then hit EOF without writing the destination.
+            let at = if index == 0 && first_read_fails { sizes.iter().sum::<usize>() as u64 - 1 } else { offset };
+            let request = test_request(source, at, bytes);
+            offset += u64::from(request.source_size);
+            statuses.submit(&mut lanes, index as u32, request);
+            request
+        }).collect();
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in sizes {
+                let Some(job) = lanes.start() else { break };
+                let (allocated, observed) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+                let worker = scope.spawn(move || run_with_probe(job, probe));
+                observed.recv_timeout(Duration::from_secs(10)).expect("the worker allocated its file buffer");
+                workers.push((release, worker));
+            }
+            let running: usize = lanes.lanes.values().map(|lane| lane.running.len()).sum();
+            let waiting: usize = lanes.lanes.values().map(|lane| lane.reads.len()).sum();
+            assert_eq!(
+                (running, waiting, lanes.staged, live.load(Ordering::Relaxed)),
+                (1, sizes.len() - 1, sizes[0] as u64, sizes[0]),
+                "running requests, waiting requests, reserved bytes, live payload bytes",
+            );
+            for index in 0..sizes.len() as u32 {
+                assert_eq!(status_result(statuses.0, index), E_PENDING);
+            }
+            let (release, worker) = workers.pop().unwrap();
+            release.send(()).unwrap();
+            worker.join().unwrap()
+        });
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        assert_eq!(lanes.staged, sizes[0] as u64);
+        lanes.finish(&job, result);
+        assert_eq!(lanes.staged, 0);
+
+        for _ in &requests[1..] {
+            let job = lanes.start().expect("the file read after returning staging space");
+            let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+            assert_eq!(live.load(Ordering::Relaxed), 0);
+            lanes.finish(&job, result);
+            assert_eq!(lanes.staged, 0);
+        }
+        for (index, request) in requests.iter().enumerate() {
+            let failed = index == 0 && first_read_fails;
+            assert_eq!(status_result(statuses.0, index as u32), if failed { END_OF_FILE } else { S_OK });
+            check_bytes(request, if failed { 0xcc } else { patterns[index] });
+        }
+    }
+
+    #[test]
+    fn plain_file_buffers_wait_for_staging_space() {
+        check_file_batch(&[6 * MIB, 6 * MIB, 6 * MIB], false);
+    }
+
+    #[test]
+    fn plain_file_read_error_releases_its_payload_and_staging_space() {
+        check_file_batch(&[6 * MIB, 6 * MIB], true);
+    }
+
+    #[test]
+    fn one_oversized_plain_file_buffer_is_admitted_from_idle() {
+        check_file_batch(&[9 * MIB, 6 * MIB], false);
+    }
+
+    #[test]
+    fn plain_memory_copy_is_free_and_zlib_file_keeps_its_source_charge() {
+        let source = vec![0x5a_u8; 6 * MIB];
+        let mut destination = vec![0_u8; source.len()];
+        let request = Request {
+            options: MEMORY_SOURCE,
+            ..test_request(source.as_ptr().cast(), 0, &mut destination)
+        };
+        let zlib = Request { options: ZLIB, destination_size: 24 << 20, ..request };
+        assert_eq!(staging_bytes(&zlib), (6 * MIB) as u64);
+
+        let statuses = TestStatuses::new(1);
+        let mut lanes = test_lanes();
+        statuses.submit(&mut lanes, 0, request);
+        let job = lanes.start().expect("the memory copy");
+        assert_eq!(job.staging, 0);
+        assert_eq!(lanes.staged, 0);
+        let result = execute(&job.request, job.into.as_ref()).map(drop);
+        lanes.finish(&job, result);
+        assert_eq!(lanes.staged, 0);
+        assert_eq!(status_result(statuses.0, 0), S_OK);
+        check_bytes(&request, 0x5a);
+    }
 
     #[test]
     fn the_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
