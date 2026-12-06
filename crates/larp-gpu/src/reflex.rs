@@ -145,6 +145,11 @@ static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
+/// Whether the driver has Reflex on now (the performance panel).
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Relaxed)
+}
+
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
@@ -339,6 +344,13 @@ fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
 /// did not; calls NVAPI refused.
 static SLEEPS: AtomicU64 = AtomicU64::new(0);
 static SLEPT_US: AtomicU64 = AtomicU64::new(0);
+/// The same sleeps for the performance panel, taken by the frame-rate line ([`take_slept_us`]).
+static PANEL_SLEPT_US: AtomicU64 = AtomicU64::new(0);
+
+/// Microseconds the update thread slept for Reflex since the last call.
+pub(crate) fn take_slept_us() -> u64 {
+    PANEL_SLEPT_US.swap(0, Relaxed)
+}
 static LONGEST_US: AtomicU64 = AtomicU64::new(0);
 static OF_A_TICK: AtomicU64 = AtomicU64::new(0);
 static OF_THEIR_OWN: AtomicU64 = AtomicU64::new(0);
@@ -380,6 +392,7 @@ pub fn tick_begin() {
         let slept = before.elapsed().as_micros() as u64;
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
+        PANEL_SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
     }
     TICK.store(frame, Relaxed);
