@@ -70,6 +70,15 @@ pub struct HookOffsets {
     pub movie_address_builder: PointerOffset,
     /// The function that assigns C text to a UI runtime string.
     pub string_assign: CodeOffset,
+    /// Call site (`call rel32`) formatting `"platform_xbsx.input_icons.Main_Button_%d"` with `r8d`.
+    pub button_format_call: CodeOffset,
+    /// Target of `button_format_call` (`callhook` verifies the 5 bytes match).
+    pub button_format_target: CodeOffset,
+    /// Call site (`call rel32`) initializing wrapped `InputIconV2`/`InputIconHint`/`InputIconTarget`
+    /// where `*(u32*)(rdx + 8)` holds the button icon ID.
+    pub wrapped_icon_call: CodeOffset,
+    /// Target of `wrapped_icon_call`.
+    pub wrapped_icon_target: CodeOffset,
 }
 
 /// The icon numbers and the gamepad controls each one pictures: the
@@ -248,11 +257,45 @@ pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
+/// Palette icon ID for combined Up/Down arrows (`↑↓`).
+pub const PALETTE_ICON_UP_DOWN: u32 = 154;
+/// Palette icon ID for combined Left/Right arrows (`←→`).
+pub const PALETTE_ICON_LEFT_RIGHT: u32 = 155;
+
+/// Deterministic PC keycap palette ID (`100..=153`) injected into `input_icons.gfx`
+/// for live per-scene button icon switching.
+pub fn palette_icon_for_vk(virtual_key: u8) -> Option<u32> {
+    Some(match virtual_key {
+        b'A'..=b'Z' => 100 + u32::from(virtual_key - b'A'),
+        b'0'..=b'9' => 126 + u32::from(virtual_key - b'0'),
+        0x01 => 136, // LMB
+        0x02 => 137, // RMB
+        0x04 => 138, // MMB
+        0x05 => 139, // M4
+        0x06 => 140, // M5
+        0x20 => 141, // Space
+        0x09 => 142, // Tab
+        0x10 | 0xA0 | 0xA1 => 143, // Shift
+        0x11 | 0xA2 | 0xA3 => 144, // Ctrl
+        0x12 | 0xA4 | 0xA5 => 145, // Alt
+        0x14 => 146, // Caps
+        0x1B => 147, // Esc
+        0x0D => 148, // Enter
+        0x08 => 149, // Backspace
+        0x25 => 150, // Left
+        0x26 => 151, // Up
+        0x27 => 152, // Right
+        0x28 => 153, // Down
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
     labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
 }
 
-/// [`input_labels`] with the bound keys given: with them, a control shows
+/// [`labels_for`] with the bound keys given: with them, a control shows
 /// the first of its keys that has a label; without, the stand-in pad's key.
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
@@ -269,6 +312,159 @@ fn labels_for(
             None => key_label(fallback_key(control)),
         })
         .collect()
+}
+
+/// The bound special key (`0x01..=0x06` mouse buttons, or `0x20` Spacebar) when a prompt
+/// maps to a single control, so [`key_caps`] draws a crisp vector icon instead of text.
+///
+/// Follows the same primary-first invariant as [`use_bound_keys`] and [`labels_for`]:
+/// `bound` lists each control's keys primary-first, so we inspect the first labelable key
+/// (skipping unlabeled keys such as mouse-wheel codes). When a keyboard key is primary before
+/// a secondary mouse/Space binding (e.g. `[b'C', 0x05]`), returning `None` lets [`labels_for`]
+/// render the primary keyboard cap rather than overriding it with a secondary icon.
+fn vector_icon_for(bound: Option<&[(PadControl, Vec<u8>)]>, controls: &[PadControl]) -> Option<u8> {
+    let [control] = controls else {
+        return None;
+    };
+    let vk = match bound {
+        Some(bound) => bound
+            .iter()
+            .filter(|(bound_to, _)| bound_to == control)
+            .flat_map(|(_, keys)| keys)
+            .copied()
+            .find(|&key| key_label(key).is_some())?,
+        None => fallback_key(*control),
+    };
+    matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06 | 0x20).then_some(vk)
+}
+
+/// A clockwise rounded rectangle in icon-cell twips (`0..1280`, y down).
+#[allow(clippy::too_many_arguments)]
+fn rounded_rect(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    r_tl: i32,
+    r_tr: i32,
+    r_br: i32,
+    r_bl: i32,
+) -> Contour {
+    let point = |x, y| Point { x, y };
+    let corner = |cx, cy, x, y| Edge::Curve {
+        control: point(cx, cy),
+        to: point(x, y),
+    };
+    let mut edges = Vec::with_capacity(8);
+    if left + r_tl < right - r_tr {
+        edges.push(Edge::Line(point(right - r_tr, top)));
+    }
+    if r_tr > 0 {
+        edges.push(corner(right, top, right, top + r_tr));
+    }
+    if top + r_tr < bottom - r_br {
+        edges.push(Edge::Line(point(right, bottom - r_br)));
+    }
+    if r_br > 0 {
+        edges.push(corner(right, bottom, right - r_br, bottom));
+    }
+    if right - r_br > left + r_bl {
+        edges.push(Edge::Line(point(left + r_bl, bottom)));
+    }
+    if r_bl > 0 {
+        edges.push(corner(left, bottom, left, bottom - r_bl));
+    }
+    if bottom - r_bl > top + r_tl {
+        edges.push(Edge::Line(point(left, top + r_tl)));
+    }
+    if r_tl > 0 {
+        edges.push(corner(left, top, left + r_tl, top));
+    }
+    Contour {
+        start: point(left + r_tl, top),
+        edges,
+    }
+}
+
+/// Vector mouse silhouette (`back`, white) + unpressed interior cutouts (`front`, black)
+/// so the active mouse button glows solid white inside a crisp white-outlined dark mouse.
+fn mouse_icon_shapes(vk: u8) -> Option<(Vec<Contour>, Vec<Contour>)> {
+    let (back, front) = match vk {
+        // Left mouse button (LMB): left quadrant solid white, right button + palm dark
+        0x01 => (
+            vec![rounded_rect(250, 100, 1030, 1180, 340, 340, 380, 380)],
+            vec![
+                rounded_rect(673, 168, 962, 540, 24, 272, 24, 24),
+                rounded_rect(318, 606, 962, 1112, 24, 24, 312, 312),
+            ],
+        ),
+        // Right mouse button (RMB): right quadrant solid white, left button + palm dark
+        0x02 => (
+            vec![rounded_rect(250, 100, 1030, 1180, 340, 340, 380, 380)],
+            vec![
+                rounded_rect(318, 168, 607, 540, 272, 24, 24, 24),
+                rounded_rect(318, 606, 962, 1112, 24, 24, 312, 312),
+            ],
+        ),
+        // Middle mouse button (MMB): center scroll-wheel capsule solid white, left/right/palm dark
+        0x04 => (
+            vec![rounded_rect(250, 100, 1030, 1180, 340, 340, 380, 380)],
+            vec![
+                rounded_rect(318, 168, 556, 540, 238, 24, 24, 24),
+                rounded_rect(724, 168, 962, 540, 24, 238, 24, 24),
+                rounded_rect(608, 168, 672, 224, 0, 0, 0, 0),
+                rounded_rect(608, 484, 672, 540, 0, 0, 0, 0),
+                rounded_rect(318, 606, 962, 1112, 24, 24, 312, 312),
+            ],
+        ),
+        // Mouse4 (lower side button): protruding lower-left side pill solid white
+        0x05 => (
+            vec![
+                rounded_rect(310, 110, 1050, 1170, 320, 320, 360, 360),
+                rounded_rect(155, 670, 275, 890, 48, 20, 20, 48),
+            ],
+            vec![
+                rounded_rect(376, 176, 650, 540, 254, 22, 22, 22),
+                rounded_rect(710, 176, 984, 540, 22, 254, 22, 22),
+                rounded_rect(376, 604, 984, 1104, 22, 22, 294, 294),
+            ],
+        ),
+        // Mouse5 (upper side button): protruding upper-left side pill solid white
+        0x06 => (
+            vec![
+                rounded_rect(310, 110, 1050, 1170, 320, 320, 360, 360),
+                rounded_rect(155, 420, 275, 640, 48, 20, 20, 48),
+            ],
+            vec![
+                rounded_rect(376, 176, 650, 540, 254, 22, 22, 22),
+                rounded_rect(710, 176, 984, 540, 22, 254, 22, 22),
+                rounded_rect(376, 604, 984, 1104, 22, 22, 294, 294),
+            ],
+        ),
+        // Spacebar (0x20): wide horizontal rounded keycap (2:1) + classic bold `␣` U-bracket
+        0x20 => {
+            let p = |x, y| Point { x, y };
+            let bracket = Contour {
+                start: p(270, 540),
+                edges: vec![
+                    Edge::Line(p(358, 540)),
+                    Edge::Line(p(358, 672)),
+                    Edge::Line(p(922, 672)),
+                    Edge::Line(p(922, 540)),
+                    Edge::Line(p(1010, 540)),
+                    Edge::Line(p(1010, 760)),
+                    Edge::Line(p(270, 760)),
+                    Edge::Line(p(270, 540)),
+                ],
+            };
+            (
+                vec![rounded_rect(40, 330, 1240, 950, 150, 150, 150, 150)],
+                vec![bracket],
+            )
+        }
+        _ => return None,
+    };
+    Some((back, front))
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -492,6 +688,15 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     Ok(Icons { movie, icons })
 }
 
+/// The controls an icon number pictures in KeyCaps mode (overriding icon 27
+/// from RightStickUp/Down to `↑↓` for phone/radio/list scrolling).
+fn keycap_controls(number: u32) -> Option<&'static [PadControl]> {
+    match number {
+        27 => Some(&[PadControl::Up, PadControl::Down]),
+        _ => controls(number),
+    }
+}
+
 /// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
 /// outlines.
 #[cfg_attr(
@@ -502,13 +707,185 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    key_caps_with_bound(movie, glyph, BOUND_KEYS.get().map(Vec::as_slice))
+}
+
+/// `movie` with each known icon drawn as a key cap, plus a full PC keycap palette
+/// (`100..=155`) appended as extra `Main_Button_<id>` sprites for live per-scene
+/// button icon switching.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws key caps")
+)]
+pub(crate) fn key_caps_with_palette(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    let Icons { movie, icons } = read_icons(movie)?;
+    let bound = BOUND_KEYS.get().map(Vec::as_slice);
+
+    const PALETTE_VKS: &[u8] = &[
+        b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H', b'I', b'J', b'K', b'L', b'M', b'N', b'O',
+        b'P', b'Q', b'R', b'S', b'T', b'U', b'V', b'W', b'X', b'Y', b'Z', b'0', b'1', b'2', b'3',
+        b'4', b'5', b'6', b'7', b'8', b'9', 0x01, 0x02, 0x04, 0x05, 0x06, 0x20, 0x09, 0x10, 0x11,
+        0x12, 0x14, 0x1B, 0x0D, 0x08, 0x25, 0x26, 0x27, 0x28,
+    ];
+
+    let mut asked = HashSet::new();
+    let mut glyphs: HashMap<char, Glyph> = HashMap::new();
+    let mut ask_chars = |s: &str| {
+        for ch in s.chars() {
+            if asked.insert(ch)
+                && let Some(found) = glyph(ch)
+            {
+                glyphs.insert(ch, found);
+            }
+        }
+    };
+    for &vk in PALETTE_VKS {
+        if let Some(lbl) = key_label(vk) {
+            ask_chars(lbl);
+        }
+    }
+    ask_chars("\u{2191}\u{2193}\u{2190}\u{2192}");
+    for character in icons
+        .iter()
+        .filter_map(|&(number, _)| labels_for(bound, keycap_controls(number)?))
+        .flatten()
+        .flat_map(str::chars)
+    {
+        if asked.insert(character)
+            && let Some(found) = glyph(character)
+        {
+            glyphs.insert(character, found);
+        }
+    }
+
+    let mut bodies: Vec<ShapeBody> = Vec::new();
+    for (number, shapes) in &icons {
+        let [back, front, rest @ ..] = shapes.as_slice() else {
+            continue;
+        };
+        let Some(icon_controls) = keycap_controls(*number) else {
+            continue;
+        };
+        if let Some(icon_vk) = vector_icon_for(bound, icon_controls)
+            && let Some((icon_back, icon_front)) = mouse_icon_shapes(icon_vk)
+        {
+            bodies.push(gfx::shape(*back, WHITE, &icon_back).ok_or(Refusal::Unreadable)?);
+            bodies.push(gfx::shape(*front, BLACK, &icon_front).ok_or(Refusal::Unreadable)?);
+            for &shape in rest {
+                bodies.push(gfx::shape(shape, BLACK, &[]).ok_or(Refusal::Unreadable)?);
+            }
+            continue;
+        }
+        let Some(keys) = labels_for(bound, icon_controls) else {
+            continue;
+        };
+        let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
+        else {
+            continue;
+        };
+        bodies.push(gfx::shape(*back, WHITE, &[cap()]).ok_or(Refusal::Unreadable)?);
+        bodies.push(label);
+        for &shape in rest {
+            bodies.push(gfx::shape(shape, BLACK, &[]).ok_or(Refusal::Unreadable)?);
+        }
+    }
+    if bodies.is_empty() {
+        return Err(Refusal::NothingDrawn);
+    }
+
+    let classes = movie.classes().ok_or(Refusal::Unreadable)?;
+    let find_template = |prefer_30: bool| {
+        classes.iter().find_map(|&(sprite_id, name)| {
+            let num = icon_number(name)?;
+            if prefer_30 && num != 30 {
+                return None;
+            }
+            if !icons.iter().any(|(n, s)| *n == num && s.len() >= 2) {
+                return None;
+            }
+            let s = std::str::from_utf8(name).ok()?;
+            let cut = s.rfind('_')? + 1;
+            Some((sprite_id, s[..cut].to_owned()))
+        })
+    };
+    let (template_sprite_id, prefix) = find_template(true)
+        .or_else(|| find_template(false))
+        .ok_or(Refusal::Unreadable)?;
+
+    let mut next_id = movie.next_character_id();
+    let mut alloc_id = || -> Result<u16, Refusal> {
+        let id = next_id;
+        next_id = next_id.checked_add(1).ok_or(Refusal::Unreadable)?;
+        Ok(id)
+    };
+
+    let mut extras = Vec::with_capacity(56);
+    for &vk in PALETTE_VKS {
+        let Some(icon_id) = palette_icon_for_vk(vk) else {
+            continue;
+        };
+        let (back_contours, front_contours) = if let Some(pair) = mouse_icon_shapes(vk) {
+            pair
+        } else {
+            let Some(lbl) = key_label(vk) else {
+                continue;
+            };
+            let Some(front_c) = label(&[lbl], &glyphs) else {
+                continue;
+            };
+            (vec![cap()], front_c)
+        };
+        let back_id = alloc_id()?;
+        let front_id = alloc_id()?;
+        let sprite_id = alloc_id()?;
+        extras.push(gfx::ExtraIcon {
+            sprite_id,
+            class_name: format!("{prefix}{icon_id}"),
+            back: gfx::shape(back_id, WHITE, &back_contours).ok_or(Refusal::Unreadable)?,
+            front: gfx::shape(front_id, BLACK, &front_contours).ok_or(Refusal::Unreadable)?,
+        });
+    }
+    for (icon_id, keys) in [
+        (PALETTE_ICON_UP_DOWN, ["\u{2191}", "\u{2193}"]),
+        (PALETTE_ICON_LEFT_RIGHT, ["\u{2190}", "\u{2192}"]),
+    ] {
+        if let Some(front_c) = label(&keys, &glyphs) {
+            let back_id = alloc_id()?;
+            let front_id = alloc_id()?;
+            let sprite_id = alloc_id()?;
+            extras.push(gfx::ExtraIcon {
+                sprite_id,
+                class_name: format!("{prefix}{icon_id}"),
+                back: gfx::shape(back_id, WHITE, &[cap()]).ok_or(Refusal::Unreadable)?,
+                front: gfx::shape(front_id, BLACK, &front_c).ok_or(Refusal::Unreadable)?,
+            });
+        }
+    }
+
+    movie
+        .replace_and_append_icons(&bodies, template_sprite_id, &extras)
+        .ok_or(Refusal::Unreadable)
+}
+
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws key caps")
+)]
+fn key_caps_with_bound(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|&(number, _)| input_labels(controls(number)?))
+        .filter_map(|&(number, _)| labels_for(bound, keycap_controls(number)?))
         .flatten()
         .flat_map(str::chars)
     {
@@ -520,12 +897,25 @@ pub(crate) fn key_caps(
     }
     let mut bodies: Vec<ShapeBody> = Vec::new();
     for (number, shapes) in &icons {
-        // The back shape becomes the cap, the next one the label, and any
-        // further ones nothing.
+        // The back shape becomes the cap (or mouse body), the next one the label (or mouse
+        // interior cutouts), and any further ones nothing.
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
+        let Some(icon_controls) = keycap_controls(*number) else {
+            continue;
+        };
+        if let Some(icon_vk) = vector_icon_for(bound, icon_controls)
+            && let Some((icon_back, icon_front)) = mouse_icon_shapes(icon_vk)
+        {
+            bodies.push(gfx::shape(*back, WHITE, &icon_back).ok_or(Refusal::Unreadable)?);
+            bodies.push(gfx::shape(*front, BLACK, &icon_front).ok_or(Refusal::Unreadable)?);
+            for &shape in rest {
+                bodies.push(gfx::shape(shape, BLACK, &[]).ok_or(Refusal::Unreadable)?);
+            }
+            continue;
+        }
+        let Some(keys) = labels_for(bound, icon_controls) else {
             continue;
         };
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
@@ -998,8 +1388,8 @@ mod tests {
 
         let redrawn = key_caps(&icon_movie(&known_icons()), &no_arrows).unwrap();
 
-        // Icons 4 to 11 are the direction pad's, on the arrow keys.
-        redrawn_only(&redrawn, |id| !(4..=11).contains(&(id / 100)));
+        // Icons 4 to 11 (and 27 in KeyCaps mode) are on the arrow keys.
+        redrawn_only(&redrawn, |id| !(4..=11).contains(&(id / 100)) && id / 100 != 27);
     }
 
     #[test]
@@ -1143,5 +1533,130 @@ mod tests {
         assert_eq!(icon_number(b"icon_1a"), None);
         assert_eq!(icon_number(b""), None);
         assert_eq!(icon_number(b"icon_99999999999"), None);
+    }
+
+    #[test]
+    fn mouse_buttons_render_distinct_valid_vector_shapes() {
+        use larp_formats::gfx;
+        use super::{BLACK, CELL_TWIPS, WHITE, mouse_icon_shapes, vector_icon_for};
+        let bound = vec![
+            (PadControl::RightTrigger, vec![0x01]),
+            (PadControl::LeftTrigger, vec![0x02]),
+            (PadControl::RightStick, vec![0x04]),
+            (PadControl::X, vec![0x05]),
+            (PadControl::Y, vec![0x06]),
+            (PadControl::A, vec![0x20]),
+            (PadControl::B, vec![b'C']),
+        ];
+        assert_eq!(vector_icon_for(Some(&bound), &[PadControl::RightTrigger]), Some(0x01));
+        assert_eq!(vector_icon_for(Some(&bound), &[PadControl::LeftTrigger]), Some(0x02));
+        assert_eq!(vector_icon_for(Some(&bound), &[PadControl::RightStick]), Some(0x04));
+        assert_eq!(vector_icon_for(Some(&bound), &[PadControl::X]), Some(0x05));
+        assert_eq!(vector_icon_for(Some(&bound), &[PadControl::Y]), Some(0x06));
+        assert_eq!(vector_icon_for(Some(&bound), &[PadControl::A]), Some(0x20));
+        assert_eq!(vector_icon_for(Some(&bound), &[PadControl::B]), None);
+        assert_eq!(
+            vector_icon_for(Some(&bound), &[PadControl::RightTrigger, PadControl::LeftTrigger]),
+            None
+        );
+
+        let mut encoded = Vec::new();
+        for vk in [0x01, 0x02, 0x04, 0x05, 0x06, 0x20] {
+            let (back, front) = mouse_icon_shapes(vk).expect("vector icon shapes");
+            assert!(!back.is_empty());
+            assert!(!front.is_empty());
+            for c in back.iter().chain(front.iter()) {
+                for p in c.points() {
+                    assert!((0..=CELL_TWIPS).contains(&p.x), "x out of cell: {}", p.x);
+                    assert!((0..=CELL_TWIPS).contains(&p.y), "y out of cell: {}", p.y);
+                }
+            }
+            assert!(gfx::shape(1, WHITE, &back).is_some(), "valid back shape");
+            assert!(gfx::shape(2, BLACK, &front).is_some(), "valid front shape");
+            encoded.push((back, front));
+        }
+        for i in 0..encoded.len() {
+            for j in (i + 1)..encoded.len() {
+                assert_ne!(encoded[i], encoded[j]);
+            }
+        }
+        assert_eq!(key_label(0x14), Some("Caps"));
+    }
+
+    #[test]
+    fn vector_icon_for_covers_multi_binding_and_edge_states() {
+        use super::{labels_for, vector_icon_for};
+
+        let bound = vec![
+            // Primary keyboard key before secondary Mouse4/Space: primary keyboard cap wins.
+            (PadControl::X, vec![b'C', 0x05]),
+            (PadControl::A, vec![b'E', 0x20]),
+            // Primary Mouse4/Space before secondary keyboard key: vector icon wins.
+            (PadControl::Y, vec![0x05, b'C']),
+            (PadControl::B, vec![0x20, b'E']),
+            // Unlabeled key (e.g. wheel/unknown) before Mouse4 is skipped, matching labels_for.
+            (PadControl::LeftShoulder, vec![0xFF, 0x05]),
+            // Only unlabeled or empty bindings yield None.
+            (PadControl::RightShoulder, vec![0xFF]),
+            (PadControl::LeftTrigger, vec![]),
+        ];
+
+        assert_eq!(vector_icon_for(Some(&bound), &[PadControl::X]), None);
+        assert_eq!(labels_for(Some(&bound), &[PadControl::X]), Some(vec!["C"]));
+
+        assert_eq!(vector_icon_for(Some(&bound), &[PadControl::A]), None);
+        assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["E"]));
+
+        assert_eq!(vector_icon_for(Some(&bound), &[PadControl::Y]), Some(0x05));
+        assert_eq!(vector_icon_for(Some(&bound), &[PadControl::B]), Some(0x20));
+
+        assert_eq!(
+            vector_icon_for(Some(&bound), &[PadControl::LeftShoulder]),
+            Some(0x05)
+        );
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::LeftShoulder]),
+            Some(vec!["M4"])
+        );
+
+        assert_eq!(
+            vector_icon_for(Some(&bound), &[PadControl::RightShoulder]),
+            None
+        );
+        assert_eq!(
+            vector_icon_for(Some(&bound), &[PadControl::LeftTrigger]),
+            None
+        );
+        // Control absent from bound list.
+        assert_eq!(
+            vector_icon_for(Some(&bound), &[PadControl::RightTrigger]),
+            None
+        );
+        // Empty and multi-control prompts never use single-icon vector shapes.
+        assert_eq!(vector_icon_for(Some(&bound), &[]), None);
+        assert_eq!(
+            vector_icon_for(Some(&bound), &[PadControl::Y, PadControl::B]),
+            None
+        );
+        // Stand-in pad fallback (`bound = None`) uses keyboard keys only, not mouse/Space.
+        assert_eq!(vector_icon_for(None, &[PadControl::A]), None);
+        assert_eq!(vector_icon_for(None, &[PadControl::RightTrigger]), None);
+    }
+
+    #[test]
+    fn key_caps_with_palette_appends_pc_palette_sprites() {
+        let original = icon_movie(&known_icons());
+        let redrawn = super::key_caps_with_palette(&original, &square).unwrap();
+        let parsed = larp_formats::gfx::Movie::parse(&redrawn).unwrap();
+        let names: Vec<String> = parsed
+            .classes()
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, n)| std::str::from_utf8(n).ok().map(str::to_owned))
+            .collect();
+        assert!(names.iter().any(|n| n.ends_with("_100"))); // A
+        assert!(names.iter().any(|n| n.ends_with("_141"))); // Space
+        assert!(names.iter().any(|n| n.ends_with("_144"))); // Ctrl
+        assert!(names.iter().any(|n| n.ends_with("_154"))); // Up+Down
     }
 }

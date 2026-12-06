@@ -93,6 +93,55 @@ static STYLE: OnceLock<Style> = OnceLock::new();
 /// answer is logged.
 static SERVED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the extended PC keycap palette (`100..=155`) was successfully appended.
+static PALETTE_READY: AtomicBool = AtomicBool::new(false);
+
+/// Live per-scene icon resolver registered by `larp-hle` (`orig_id -> palette_id`).
+static LIVE_RESOLVER: OnceLock<fn(u32) -> Option<u32>> = OnceLock::new();
+
+/// Registers the live per-scene button icon resolver (`orig_id -> palette_id`).
+pub fn set_live_icon_resolver(resolver: fn(u32) -> Option<u32>) {
+    let _ = LIVE_RESOLVER.set(resolver);
+}
+
+unsafe extern "C" fn button_id_before(regs: *mut larp_loader::callhook::Regs) {
+    if !PALETTE_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(resolver) = LIVE_RESOLVER.get() else {
+        return;
+    };
+    // SAFETY: `regs` is a valid pointer to saved registers on the thunk stack.
+    unsafe {
+        let orig = ((*regs).r8 & 0xFFFF_FFFF) as u32;
+        if let Some(mapped) = resolver(orig) {
+            (*regs).r8 = u64::from(mapped);
+        }
+    }
+}
+
+unsafe extern "C" fn wrapped_icon_before(regs: *mut larp_loader::callhook::Regs) {
+    if !PALETTE_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(resolver) = LIVE_RESOLVER.get() else {
+        return;
+    };
+    // SAFETY: `regs` points to saved volatile registers on the thunk stack;
+    // `rdx` is `&info` (`[rsp+0x58]` in caller) with `u32 icon_id` at `+8`.
+    unsafe {
+        let info = (*regs).rdx as usize;
+        if info < 0x1_0000 || (info >> 47) != 0 || (info & 3) != 0 {
+            return;
+        }
+        let id_ptr = (info + 8) as *mut u32;
+        let orig = id_ptr.read_unaligned();
+        if let Some(mapped) = resolver(orig) {
+            id_ptr.write_unaligned(mapped);
+        }
+    }
+}
+
 /// Warnings logged once each, however often their cause comes back.
 #[derive(Clone, Copy, Debug)]
 enum Warning {
@@ -197,6 +246,38 @@ pub unsafe fn install(
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
+    if style == Style::KeyCaps
+        && offsets.button_format_call.0 != 0
+        && offsets.button_format_target.0 != 0
+    {
+        // SAFETY: no title thread runs yet; `redirect_call` verifies the 5-byte call instruction.
+        match unsafe {
+            larp_loader::callhook::redirect_call(
+                image.base() + offsets.button_format_call.0 as usize,
+                image.base() + offsets.button_format_target.0 as usize,
+                button_id_before,
+            )
+        } {
+            Ok(()) => tracing::info!("prompts: live per-scene button icon hook installed"),
+            Err(e) => tracing::warn!(error = %e, "prompts: live button icon hook skipped"),
+        }
+    }
+    if style == Style::KeyCaps
+        && offsets.wrapped_icon_call.0 != 0
+        && offsets.wrapped_icon_target.0 != 0
+    {
+        // SAFETY: no title thread runs yet; `redirect_call` verifies the 5-byte call instruction.
+        match unsafe {
+            larp_loader::callhook::redirect_call(
+                image.base() + offsets.wrapped_icon_call.0 as usize,
+                image.base() + offsets.wrapped_icon_target.0 as usize,
+                wrapped_icon_before,
+            )
+        } {
+            Ok(()) => tracing::info!("prompts: live wrapped icon hook installed"),
+            Err(e) => tracing::warn!(error = %e, "prompts: live wrapped icon hook skipped"),
+        }
+    }
     Ok(())
 }
 
@@ -259,7 +340,7 @@ impl UiText {
     /// `string` is a live UI runtime string that no other thread changes.
     unsafe fn read(string: UiString) -> Option<Self> {
         let block = string.0 & !STRING_FLAG_MASK;
-        if block == 0 {
+        if block < 0x1_0000 || (block >> 47) != 0 {
             return None;
         }
         let from = block.checked_add(STRING_TEXT_OFFSET_BYTES)? as *const u8;
@@ -332,8 +413,25 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
     let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
-    let warning = match style.redraw(&original, &glyph) {
+    let (result, palette_used) = if style == Style::KeyCaps {
+        match super::key_caps_with_palette(&original, &glyph) {
+            Ok(drawn) => (Ok(drawn), true),
+            Err(Refusal::NotIconMovie) => (Err(Refusal::NotIconMovie), false),
+            Err(_) => (style.redraw(&original, &glyph), false),
+        }
+    } else {
+        (style.redraw(&original, &glyph), false)
+    };
+    let warning = match result {
         Ok(drawn) => {
+            if palette_used {
+                PALETTE_READY.store(true, Ordering::Release);
+            }
+            let orig_abc = if palette_used {
+                gfx::Movie::parse(&original).map(|m| m.do_abc_info())
+            } else {
+                None
+            };
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
             if let Some(redrawn) = drawn_before(&kept) {
@@ -343,10 +441,20 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             kept.drawn.push(Drawn { original, redrawn });
             drop(kept);
             match style {
-                Style::KeyCaps => tracing::info!(
-                    bytes = redrawn.len(),
-                    "prompts: key caps drawn into the icon movie"
-                ),
+                Style::KeyCaps => {
+                    if palette_used {
+                        tracing::info!(
+                            bytes = redrawn.len(),
+                            ?orig_abc,
+                            "prompts: key caps + dynamic PC palette drawn into the icon movie"
+                        );
+                    } else {
+                        tracing::info!(
+                            bytes = redrawn.len(),
+                            "prompts: key caps drawn into the icon movie"
+                        );
+                    }
+                }
                 Style::PlayStation => tracing::info!(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
