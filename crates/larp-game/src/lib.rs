@@ -27,6 +27,10 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     key_prompts: prompts::HookOffsets {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),
+        button_format_call: prompts::CodeOffset(0x02a5_2f7d),
+        button_format_target: prompts::CodeOffset(0x00bb_7840),
+        wrapped_icon_call: prompts::CodeOffset(0x02a5_3064),
+        wrapped_icon_target: prompts::CodeOffset(0x02a5_30e0),
     },
 }];
 
