@@ -85,10 +85,12 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   fi
   if larp_has_old_d3dcompiler; then
     printf '  d3dcompiler: outdated 2013 version (run setup to upgrade)\n'
+  elif ! command -v file >/dev/null 2>&1; then
+    printf '  d3dcompiler: install file to check DLL architecture\n'
   elif larp_has_native_d3dcompiler; then
-    printf '  d3dcompiler: native d3dcompiler_47.dll present (version not checked)\n'
+    printf '  d3dcompiler: x64 d3dcompiler_47.dll present (shader support not checked)\n'
   else
-    printf '  d3dcompiler: missing or Wine builtin (host ray tracing disabled)\n'
+    printf '  d3dcompiler: missing, undersized or incompatible DLL (run setup to repair)\n'
   fi
   if [[ "$GPU_VENDOR" == "nvidia" ]]; then
     for dll in nvngx_dlss.dll nvngx_dlssg.dll nvngx_dlssd.dll; do
@@ -106,8 +108,10 @@ missing_tools=()
 if ! command -v umu-run >/dev/null 2>&1; then
   missing_tools+=(umu-run)
 fi
-if [[ "$SKIP_D3DCOMPILER" -eq 0 ]] && ! command -v winetricks >/dev/null 2>&1; then
-  missing_tools+=(winetricks)
+if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
+  for tool in winetricks file; do
+    command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
+  done
 fi
 
 if [[ "${#missing_tools[@]}" -gt 0 ]]; then
@@ -149,9 +153,14 @@ fi
 if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
   if [[ "$FORCE_D3DCOMPILER" -eq 1 ]] || ! larp_has_native_d3dcompiler; then
     printf 'Installing native Microsoft d3dcompiler_47.dll into %s/pfx (for host ray tracing)...\n' "$WINEPREFIX"
-    WINEPREFIX="$WINEPREFIX/pfx" winetricks -q d3dcompiler_47
+    install_args=(-q)
+    # A recorded verb can make winetricks skip a repair in an existing prefix.
+    if [[ "$FORCE_D3DCOMPILER" -eq 1 ]] || grep -Fxq d3dcompiler_47 "$WINEPREFIX/pfx/winetricks.log" 2>/dev/null; then
+      install_args+=(-f)
+    fi
+    WINEPREFIX="$WINEPREFIX/pfx" winetricks "${install_args[@]}" d3dcompiler_47
   else
-    printf 'Native d3dcompiler_47.dll already present in %s/pfx.\n' "$WINEPREFIX"
+    printf 'x64 d3dcompiler_47.dll already present in %s/pfx.\n' "$WINEPREFIX"
   fi
   if larp_has_old_d3dcompiler; then
     (
@@ -170,8 +179,12 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
       printf '%s  %s\n' '3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914' "$tmp/fil3585cb2ea5db13cc0838f8d06b5c9679" | sha256sum -c -
       dll="$(larp_wine_system32_dir)/d3dcompiler_47.dll"
       cp -n "$dll" "$dll.old-2013"
-      cp "$tmp/fil3585cb2ea5db13cc0838f8d06b5c9679" "$dll"
+      cp --remove-destination "$tmp/fil3585cb2ea5db13cc0838f8d06b5c9679" "$dll"
     )
+  fi
+  if ! larp_has_native_d3dcompiler; then
+    printf 'error: expected an x64 compiler DLL at %s/d3dcompiler_47.dll after setup.\n' "$(larp_wine_system32_dir)" >&2
+    exit 1
   fi
 fi
 
