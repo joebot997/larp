@@ -181,15 +181,18 @@ larp_wine_system32_dir() {
 }
 
 larp_has_native_d3dcompiler() {
-  local dll size
+  local dll size format
   dll="$(larp_wine_system32_dir)/d3dcompiler_47.dll"
-  [[ -f "$dll" ]] || return 1
+  [[ -f "$dll" && -r "$dll" ]] || return 1
   if command -v stat >/dev/null 2>&1; then
     size="$(stat -Lc '%s' "$dll" 2>/dev/null || echo 0)"
   else
     size="$(wc -c < "$dll" 2>/dev/null || echo 0)"
   fi
-  [[ "$size" -ge 1000000 ]]
+  [[ "$size" -ge 1000000 ]] || return 1
+  format="$(LC_ALL=C file -Lb -- "$dll" 2>/dev/null)" || return 1
+  # ARM64EC and ARM64X descriptions can also mention x86-64.
+  [[ "$format" == PE32+* && "$format" == *"(DLL)"* && "$format" == *x86-64* && "$format" != *ARM64* ]]
 }
 larp_has_old_d3dcompiler() {
   local dll

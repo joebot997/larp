@@ -22,6 +22,7 @@
           pkgs.directx-shader-compiler
           pkgs.umu-launcher
           pkgs.winetricks
+          pkgs.file
           pkgs.cabextract
           pkgs.curl
         ];
