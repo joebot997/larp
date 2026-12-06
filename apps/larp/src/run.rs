@@ -159,6 +159,9 @@ pub fn run(
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
+                larp_game::prompts::hook::set_live_icon_resolver(
+                    larp_hle::modules::gameinput::mouse::resolve_live_icon,
+                );
             }
             
             if let Some(b) = build {

@@ -42,6 +42,7 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+const HUD_PHONE: u32 = 0xc44a_10d7; // phone UI overlay
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -59,6 +60,7 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
+static PHONE_ACTIVE_CACHED: AtomicBool = AtomicBool::new(false);
 /// Mouse counts not yet given to the camera.
 static CAM_DX: AtomicI32 = AtomicI32::new(0);
 static CAM_DY: AtomicI32 = AtomicI32::new(0);
@@ -119,12 +121,26 @@ pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-/// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
+/// Refreshes the cached radial-wheel and phone HUD state from the 8 ms input poll thread.
 pub fn refresh_radial_wheel_cache() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    let phone = if base != 0
+        && let Some((entries, count)) = unsafe { hud_table(base) }
+    {
+        unsafe { hud_comp_visible(base, entries, count, HUD_PHONE) }
+    } else {
+        false
+    };
+    PHONE_ACTIVE_CACHED.store(phone, Ordering::Relaxed);
     let open = is_radial_wheel_active();
     RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
     open
+}
+
+/// Whether the phone HUD overlay (`0xc44a10d7`) is currently open.
+pub fn is_phone_active() -> bool {
+    PHONE_ACTIVE_CACHED.load(Ordering::Relaxed)
 }
 
 fn cached_radial_wheel_active() -> bool {
@@ -293,6 +309,22 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
         let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
         ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
     }
+}
+
+/// Whether the title shows its pause or shop menu (`pause_menu` / `shop_menu`).
+pub fn is_hud_menu_open() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for the known build; `hud_table` pointer-checks every read.
+    unsafe {
+        if let Some((entries, count)) = hud_table(base) {
+            return hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
+        }
+    }
+    false
 }
 
 /// Whether the title shows its weapon / equipment / radio wheel

@@ -21,6 +21,7 @@ const DEFINE_SHAPE_3: u16 = 32;
 const DEFINE_SPRITE: u16 = 39;
 const PLACE_OBJECT_3: u16 = 70;
 const SYMBOL_CLASS: u16 = 76;
+const DO_ABC: u16 = 82;
 
 /// A tag header's length field when the real length follows as a `u32`.
 const LONG_TAG: u16 = 0x3F;
@@ -118,6 +119,15 @@ impl<P: Copy> Contour<P> {
 pub struct ShapeBody {
     id: u16,
     bytes: Vec<u8>,
+}
+
+/// An additional 2-layer icon sprite + symbol-class export to append to a movie.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtraIcon {
+    pub sprite_id: u16,
+    pub class_name: String,
+    pub back: ShapeBody,
+    pub front: ShapeBody,
 }
 
 /// What one placement tag does at its depth.
@@ -399,6 +409,386 @@ impl<'a> Movie<'a> {
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)
     }
+
+    /// Returns one past the highest character/sprite ID used in shapes, sprites, or symbol classes.
+    #[must_use]
+    pub fn next_character_id(&self) -> u16 {
+        let mut max_id = 0u16;
+        for &id in self.shape_counts.keys() {
+            max_id = max_id.max(id);
+        }
+        for body in self.bodies(DEFINE_SPRITE) {
+            if let Some(id) = u16_at(body, 0) {
+                max_id = max_id.max(id);
+            }
+        }
+        if let Some(classes) = self.classes() {
+            for (id, _) in classes {
+                max_id = max_id.max(id);
+            }
+        }
+        max_id.saturating_add(1).max(1)
+    }
+
+    /// Returns `(do_abc_count, first_tag_info)` where `first_tag_info` is
+    /// `(flags, name, minor_version, major_version)` for logging.
+    #[must_use]
+    pub fn do_abc_info(&self) -> (usize, Option<(u32, String, u16, u16)>) {
+        let count = self.tags.iter().filter(|t| t.code == DO_ABC).count();
+        let first = self.bodies(DO_ABC).next().and_then(|body| {
+            if body.len() < 9 {
+                return None;
+            }
+            let flags = u32_at(body, 0)?;
+            let rest = body.get(4..)?;
+            let end = rest.iter().position(|&b| b == 0)?;
+            let name = std::str::from_utf8(rest.get(..end)?).ok()?.to_owned();
+            let minor = u16_at(body, 4 + end + 1)?;
+            let major = u16_at(body, 4 + end + 3)?;
+            Some((flags, name, minor, major))
+        });
+        (count, first)
+    }
+
+    /// Replaces existing shapes like [`Self::replace_shapes`] and appends `extras`
+    /// (cloned from `template_sprite_id`'s two-layer placement structure) plus their
+    /// `SymbolClass` exports.
+    #[must_use]
+    pub fn replace_and_append_icons(
+        &self,
+        bodies: &[ShapeBody],
+        template_sprite_id: u16,
+        extras: &[ExtraIcon],
+    ) -> Option<Vec<u8>> {
+        if extras.is_empty() {
+            return self.replace_shapes(bodies);
+        }
+        let template_body = self
+            .bodies(DEFINE_SPRITE)
+            .find(|body| u16_at(body, 0) == Some(template_sprite_id))?;
+        let template_tags = tags(template_body, 4..template_body.len())?;
+        let mut placed: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+        for tag in template_tags {
+            let body = template_body.get(tag.body.clone())?;
+            match tag.code {
+                PLACE_OBJECT if body.len() >= 4 => {
+                    placed.push((u16_at(body, 2)?, tag.code, body.to_vec()));
+                }
+                PLACE_OBJECT_2 if body.len() >= 5 && (*body.first()? & PLACE_NAMES_CHARACTER) != 0 => {
+                    placed.push((u16_at(body, 1)?, tag.code, body.to_vec()));
+                }
+                _ => {}
+            }
+        }
+        placed.sort_by_key(|(depth, _, _)| *depth);
+        if placed.len() < 2 {
+            return None;
+        }
+        let (_, back_code, back_place) = &placed[0];
+        let (_, front_code, front_place) = &placed[1];
+
+        let patch_place = |code: u16, tpl: &[u8], char_id: u16| -> Option<Vec<u8>> {
+            let mut v = tpl.to_vec();
+            let id_bytes = char_id.to_le_bytes();
+            match code {
+                PLACE_OBJECT => v.get_mut(0..2)?.copy_from_slice(&id_bytes),
+                PLACE_OBJECT_2 => v.get_mut(3..5)?.copy_from_slice(&id_bytes),
+                _ => return None,
+            }
+            Some(v)
+        };
+        let push_long_tag = |out: &mut Vec<u8>, code: u16, body: &[u8]| -> Option<()> {
+            out.extend(((code << 6) | LONG_TAG).to_le_bytes());
+            out.extend(u32::try_from(body.len()).ok()?.to_le_bytes());
+            out.extend(body);
+            Some(())
+        };
+
+        let counts = &self.shape_counts;
+        let mut by_id = HashMap::with_capacity(bodies.len());
+        for body in bodies {
+            if counts.get(&body.id) != Some(&1) || by_id.insert(body.id, body).is_some() {
+                return None;
+            }
+        }
+
+        let has_symbol_class = self.tags.iter().any(|t| t.code == SYMBOL_CLASS);
+        let abc_flags = self.do_abc_info().1.map_or(1, |(flags, _, _, _)| flags);
+        let mut extras_emitted = false;
+        let mut symbols_extended = false;
+        let mut out = Vec::with_capacity(self.bytes.len() + extras.len() * 320);
+        out.extend(self.bytes.get(..self.first)?);
+
+        let emit_extras = |out: &mut Vec<u8>| -> Option<()> {
+            for extra in extras {
+                push_long_tag(out, DEFINE_SHAPE_3, &extra.back.bytes)?;
+                push_long_tag(out, DEFINE_SHAPE_3, &extra.front.bytes)?;
+                let mut sprite = Vec::with_capacity(64);
+                sprite.extend(extra.sprite_id.to_le_bytes());
+                sprite.extend(1u16.to_le_bytes());
+                let bp = patch_place(*back_code, back_place, extra.back.id)?;
+                let fp = patch_place(*front_code, front_place, extra.front.id)?;
+                push_long_tag(&mut sprite, *back_code, &bp)?;
+                push_long_tag(&mut sprite, *front_code, &fp)?;
+                sprite.extend((SHOW_FRAME << 6).to_le_bytes());
+                sprite.extend((END << 6).to_le_bytes());
+                push_long_tag(out, DEFINE_SPRITE, &sprite)?;
+            }
+            if has_symbol_class {
+                let class_names: Vec<&str> =
+                    extras.iter().map(|e| e.class_name.as_str()).collect();
+                let abc_bytes = build_movieclip_abc(&class_names)?;
+                let mut do_abc_body = Vec::with_capacity(17 + abc_bytes.len());
+                do_abc_body.extend(abc_flags.to_le_bytes());
+                do_abc_body.extend(b"larp_palette\0");
+                do_abc_body.extend(&abc_bytes);
+                push_long_tag(out, DO_ABC, &do_abc_body)?;
+            }
+            Some(())
+        };
+
+        for tag in &self.tags {
+            if !extras_emitted
+                && ((has_symbol_class && tag.code == SYMBOL_CLASS)
+                    || (!has_symbol_class && tag.code == END))
+            {
+                emit_extras(&mut out)?;
+                extras_emitted = true;
+            }
+            if tag.code == SYMBOL_CLASS && !symbols_extended {
+                let body = self.bytes.get(tag.body.clone())?;
+                let orig_count = u16_at(body, 0)?;
+                let new_count = orig_count.checked_add(u16::try_from(extras.len()).ok()?)?;
+                let mut new_sym = Vec::with_capacity(body.len() + extras.len() * 48);
+                new_sym.extend(new_count.to_le_bytes());
+                new_sym.extend(body.get(2..)?);
+                for extra in extras {
+                    new_sym.extend(extra.sprite_id.to_le_bytes());
+                    new_sym.extend(extra.class_name.as_bytes());
+                    new_sym.push(0);
+                }
+                push_long_tag(&mut out, SYMBOL_CLASS, &new_sym)?;
+                symbols_extended = true;
+                continue;
+            }
+            let id = (tag.code == DEFINE_SHAPE_3)
+                .then(|| u16_at(self.bytes.get(tag.body.clone())?, 0))
+                .flatten();
+            match id.and_then(|id| by_id.get(&id)) {
+                Some(body) => push_long_tag(&mut out, DEFINE_SHAPE_3, &body.bytes)?,
+                None => out.extend(self.bytes.get(tag.start..tag.body.end)?),
+            }
+        }
+        let len = u32::try_from(out.len()).ok()?.to_le_bytes();
+        out.get_mut(4..8)?.copy_from_slice(&len);
+        Some(out)
+    }
+}
+
+fn put_u30(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+/// Builds a minimal AVM2 `abcFile` (minor 16, major 46) declaring each `class_name`
+/// as `public dynamic class <ShortName> extends flash.display.MovieClip`.
+fn build_movieclip_abc(class_names: &[&str]) -> Option<Vec<u8>> {
+    if class_names.is_empty() {
+        return None;
+    }
+    let mut strings: Vec<String> = vec![
+        String::new(),                  // 1: ""
+        "Object".to_owned(),            // 2
+        "flash.events".to_owned(),      // 3
+        "EventDispatcher".to_owned(),   // 4
+        "flash.display".to_owned(),     // 5
+        "DisplayObject".to_owned(),     // 6
+        "InteractiveObject".to_owned(), // 7
+        "DisplayObjectContainer".to_owned(), // 8
+        "Sprite".to_owned(),            // 9
+        "MovieClip".to_owned(),         // 10
+    ];
+    let mut namespaces: Vec<(u8, u32)> = vec![
+        (0x16, 1), // 1: PackageNamespace("")
+        (0x16, 3), // 2: PackageNamespace("flash.events")
+        (0x16, 5), // 3: PackageNamespace("flash.display")
+    ];
+    let mut pkg_ns_map: HashMap<&str, u32> = HashMap::new();
+    let mut class_meta: Vec<(u32, u32, u32)> = Vec::with_capacity(class_names.len());
+
+    for &full_name in class_names {
+        let (pkg, short) = match full_name.rsplit_once('.') {
+            Some((p, s)) if !s.is_empty() => (p, s),
+            _ if !full_name.is_empty() => ("", full_name),
+            _ => return None,
+        };
+        let pkg_ns_idx = if pkg.is_empty() {
+            1
+        } else if let Some(&existing) = pkg_ns_map.get(pkg) {
+            existing
+        } else {
+            strings.push(pkg.to_owned());
+            let pkg_str_idx = u32::try_from(strings.len()).ok()?;
+            namespaces.push((0x16, pkg_str_idx));
+            let ns_idx = u32::try_from(namespaces.len()).ok()?;
+            pkg_ns_map.insert(pkg, ns_idx);
+            ns_idx
+        };
+
+        strings.push(short.to_owned());
+        let short_str_idx = u32::try_from(strings.len()).ok()?;
+
+        let prot_str = if pkg.is_empty() {
+            short.to_owned()
+        } else {
+            format!("{pkg}:{short}")
+        };
+        strings.push(prot_str);
+        let prot_str_idx = u32::try_from(strings.len()).ok()?;
+        namespaces.push((0x18, prot_str_idx));
+        let prot_ns_idx = u32::try_from(namespaces.len()).ok()?;
+
+        class_meta.push((pkg_ns_idx, short_str_idx, prot_ns_idx));
+    }
+
+    let multinames: Vec<(u32, u32)> = [
+        (1, 2),  // 1: Object
+        (2, 4),  // 2: flash.events::EventDispatcher
+        (3, 6),  // 3: flash.display::DisplayObject
+        (3, 7),  // 4: flash.display::InteractiveObject
+        (3, 8),  // 5: flash.display::DisplayObjectContainer
+        (3, 9),  // 6: flash.display::Sprite
+        (3, 10), // 7: flash.display::MovieClip
+    ]
+    .into_iter()
+    .chain(class_meta.iter().map(|&(ns, s, _)| (ns, s)))
+    .collect();
+
+    let n = u32::try_from(class_names.len()).ok()?;
+    let method_count = n.checked_mul(3)?;
+
+    let mut out = Vec::with_capacity(256 + class_names.len() * 128);
+    out.extend(16u16.to_le_bytes()); // minor_version
+    out.extend(46u16.to_le_bytes()); // major_version
+    put_u30(&mut out, 0); // int_count
+    put_u30(&mut out, 0); // uint_count
+    put_u30(&mut out, 0); // double_count
+
+    put_u30(&mut out, u32::try_from(1 + strings.len()).ok()?);
+    for s in &strings {
+        put_u30(&mut out, u32::try_from(s.len()).ok()?);
+        out.extend(s.as_bytes());
+    }
+
+    put_u30(&mut out, u32::try_from(1 + namespaces.len()).ok()?);
+    for &(kind, name_idx) in &namespaces {
+        out.push(kind);
+        put_u30(&mut out, name_idx);
+    }
+
+    put_u30(&mut out, 0); // ns_set_count
+
+    put_u30(&mut out, u32::try_from(1 + multinames.len()).ok()?);
+    for &(ns_idx, name_idx) in &multinames {
+        out.push(0x07); // CONSTANT_QName
+        put_u30(&mut out, ns_idx);
+        put_u30(&mut out, name_idx);
+    }
+
+    put_u30(&mut out, method_count);
+    for _ in 0..method_count {
+        out.extend([0, 0, 0, 0]); // param_count=0, return_type=0, name=0, flags=0
+    }
+
+    put_u30(&mut out, 0); // metadata_count
+
+    put_u30(&mut out, n); // class_count
+    for (i, &(_, _, prot_ns_idx)) in class_meta.iter().enumerate() {
+        let idx = u32::try_from(i).ok()?;
+        put_u30(&mut out, 8 + idx); // name
+        put_u30(&mut out, 7); // super_name: MovieClip
+        out.push(0x08); // CONSTANT_ClassProtectedNs
+        put_u30(&mut out, prot_ns_idx);
+        put_u30(&mut out, 0); // intrf_count
+        put_u30(&mut out, 3 * idx + 1); // iinit
+        put_u30(&mut out, 0); // trait_count
+    }
+    for i in 0..n {
+        put_u30(&mut out, 3 * i); // cinit
+        put_u30(&mut out, 0); // trait_count
+    }
+
+    put_u30(&mut out, n); // script_count
+    for i in 0..n {
+        put_u30(&mut out, 3 * i + 2); // init (sinit)
+        put_u30(&mut out, 1); // trait_count
+        put_u30(&mut out, 8 + i); // trait name
+        out.push(4); // Trait_Class
+        put_u30(&mut out, 0); // slot_id (auto)
+        put_u30(&mut out, i); // classi
+    }
+
+    put_u30(&mut out, method_count); // method_body_count
+    let mut sinit_code = Vec::with_capacity(48);
+    for i in 0..n {
+        // cinit
+        put_u30(&mut out, 3 * i);
+        put_u30(&mut out, 1); // max_stack
+        put_u30(&mut out, 1); // local_count
+        put_u30(&mut out, 9); // init_scope_depth
+        put_u30(&mut out, 10); // max_scope_depth
+        put_u30(&mut out, 3); // code_length
+        out.extend([0xD0, 0x30, 0x47]); // getlocal_0; pushscope; returnvoid
+        put_u30(&mut out, 0); // exception_count
+        put_u30(&mut out, 0); // trait_count
+
+        // iinit
+        put_u30(&mut out, 3 * i + 1);
+        put_u30(&mut out, 1);
+        put_u30(&mut out, 1);
+        put_u30(&mut out, 10);
+        put_u30(&mut out, 11);
+        put_u30(&mut out, 6);
+        out.extend([0xD0, 0x30, 0xD0, 0x49, 0x00, 0x47]); // getlocal_0; pushscope; getlocal_0; constructsuper 0; returnvoid
+        put_u30(&mut out, 0);
+        put_u30(&mut out, 0);
+
+        // sinit
+        sinit_code.clear();
+        sinit_code.extend([0xD0, 0x30, 0x65, 0x00]); // getlocal_0; pushscope; getscopeobject 0
+        for mn in 1u32..=7 {
+            sinit_code.push(0x60); // getlex
+            put_u30(&mut sinit_code, mn);
+            sinit_code.push(0x30); // pushscope
+        }
+        sinit_code.extend([0x60, 0x07, 0x58]); // getlex MovieClip; newclass
+        put_u30(&mut sinit_code, i);
+        sinit_code.extend([0x1D; 7]); // popscope x 7
+        sinit_code.push(0x68); // initproperty
+        put_u30(&mut sinit_code, 8 + i);
+        sinit_code.push(0x47); // returnvoid
+
+        put_u30(&mut out, 3 * i + 2);
+        put_u30(&mut out, 2); // max_stack
+        put_u30(&mut out, 1); // local_count
+        put_u30(&mut out, 1); // init_scope_depth
+        put_u30(&mut out, 9); // max_scope_depth
+        put_u30(&mut out, u32::try_from(sinit_code.len()).ok()?);
+        out.extend(&sinit_code);
+        put_u30(&mut out, 0);
+        put_u30(&mut out, 0);
+    }
+
+    Some(out)
 }
 
 /// A defined shape seen from outside: its bounds in twips, and the colour
@@ -1031,5 +1421,155 @@ mod tests {
         assert!(names_movie(&header, 32));
         assert!(!names_movie(&header, 31));
         assert!(!names_movie(b"CFX\x0b\x20\0\0\0", 32));
+    }
+
+    #[test]
+    fn replace_and_append_icons_adds_valid_sprites_and_classes() {
+        let s1 = shape(1, [0xFF; 4], &[lines(point(0, 0), &[point(20, 0), point(20, 20), point(0, 0)])]).unwrap();
+        let s2 = shape(2, [0, 0, 0, 0xFF], &[lines(point(2, 2), &[point(10, 2), point(10, 10), point(2, 2)])]).unwrap();
+        let mut sprite_body = vec![10u8, 0, 1, 0];
+        sprite_body.extend(tag(PLACE_OBJECT_2, &[super::PLACE_NAMES_CHARACTER, 1, 0, 1, 0]));
+        sprite_body.extend(tag(PLACE_OBJECT_2, &[super::PLACE_NAMES_CHARACTER, 2, 0, 2, 0]));
+        sprite_body.extend(tag(SHOW_FRAME, &[]));
+        sprite_body.extend(tag(END, &[]));
+        let mut sym = vec![1u8, 0, 10, 0];
+        sym.extend(b"platform_xbsx.input_icons.Main_Button_30\0");
+        let raw = movie(&[
+            long_tag(DEFINE_SHAPE_3, &s1.bytes),
+            long_tag(DEFINE_SHAPE_3, &s2.bytes),
+            tag(DEFINE_SPRITE, &sprite_body),
+            tag(SYMBOL_CLASS, &sym),
+            tag(END, &[]),
+        ]);
+        let parsed = Movie::parse(&raw).unwrap();
+        assert_eq!(parsed.next_character_id(), 11);
+
+        let extra = super::ExtraIcon {
+            sprite_id: 13,
+            class_name: "platform_xbsx.input_icons.Main_Button_100".to_owned(),
+            back: shape(11, [0xFF; 4], &[lines(point(0, 0), &[point(20, 0), point(20, 20), point(0, 0)])]).unwrap(),
+            front: shape(12, [0, 0, 0, 0xFF], &[]).unwrap(),
+        };
+        let out = parsed.replace_and_append_icons(&[s1], 10, &[extra]).unwrap();
+        let reparsed = Movie::parse(&out).unwrap();
+        let classes = reparsed.classes().unwrap();
+        assert_eq!(classes.len(), 2);
+        assert_eq!(classes[1], (13, b"platform_xbsx.input_icons.Main_Button_100".as_slice()));
+        let sprites = reparsed.sprites().unwrap();
+        assert_eq!(sprites.len(), 2);
+        assert_eq!(sprites[1].id, 13);
+        assert_eq!(sprites[1].placements.len(), 2);
+        let (abc_count, abc_info) = reparsed.do_abc_info();
+        assert_eq!(abc_count, 1);
+        let (flags, name, minor, major) = abc_info.unwrap();
+        assert_eq!((flags, name.as_str(), minor, major), (1, "larp_palette", 16, 46));
+        let abc_pos = reparsed.tags.iter().position(|t| t.code == super::DO_ABC).unwrap();
+        let sym_pos = reparsed.tags.iter().position(|t| t.code == SYMBOL_CLASS).unwrap();
+        assert!(abc_pos < sym_pos, "DoABC must precede SymbolClass");
+    }
+
+    #[test]
+    fn build_movieclip_abc_produces_valid_avm2_bytecode() {
+        let abc = super::build_movieclip_abc(&[
+            "platform_xbsx.input_icons.Main_Button_100",
+            "platform_xbsx.input_icons.Main_Button_144",
+        ])
+        .unwrap();
+        let mut at = 0usize;
+        let read_u16 = |buf: &[u8], at: &mut usize| -> u16 {
+            let v = u16::from_le_bytes([buf[*at], buf[*at + 1]]);
+            *at += 2;
+            v
+        };
+        let read_u30 = |buf: &[u8], at: &mut usize| -> u32 {
+            let mut val = 0u32;
+            for shift in (0..35).step_by(7) {
+                let b = buf[*at];
+                *at += 1;
+                val |= u32::from(b & 0x7F) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
+            }
+            val
+        };
+
+        assert_eq!(read_u16(&abc, &mut at), 16);
+        assert_eq!(read_u16(&abc, &mut at), 46);
+        assert_eq!(read_u30(&abc, &mut at), 0); // int_count
+        assert_eq!(read_u30(&abc, &mut at), 0); // uint_count
+        assert_eq!(read_u30(&abc, &mut at), 0); // double_count
+
+        let str_count = read_u30(&abc, &mut at);
+        assert_eq!(str_count, 16); // 1 implicit + 10 base + 1 pkg + 2*2 per class
+        for _ in 1..str_count {
+            let len = read_u30(&abc, &mut at) as usize;
+            at += len;
+        }
+        let ns_count = read_u30(&abc, &mut at);
+        assert_eq!(ns_count, 7); // 1 implicit + 3 base + 1 pkg + 2 protected
+        for _ in 1..ns_count {
+            at += 1;
+            let _ = read_u30(&abc, &mut at);
+        }
+        assert_eq!(read_u30(&abc, &mut at), 0); // ns_set_count
+        let mn_count = read_u30(&abc, &mut at);
+        assert_eq!(mn_count, 10); // 1 implicit + 7 ancestors + 2 classes
+        for _ in 1..mn_count {
+            assert_eq!(abc[at], 0x07);
+            at += 1;
+            let _ = read_u30(&abc, &mut at);
+            let _ = read_u30(&abc, &mut at);
+        }
+        let method_count = read_u30(&abc, &mut at);
+        assert_eq!(method_count, 6);
+        for _ in 0..method_count {
+            assert_eq!(read_u30(&abc, &mut at), 0);
+            assert_eq!(read_u30(&abc, &mut at), 0);
+            assert_eq!(read_u30(&abc, &mut at), 0);
+            at += 1;
+        }
+        assert_eq!(read_u30(&abc, &mut at), 0); // metadata_count
+        let class_count = read_u30(&abc, &mut at);
+        assert_eq!(class_count, 2);
+        for _ in 0..class_count {
+            let _ = read_u30(&abc, &mut at);
+            assert_eq!(read_u30(&abc, &mut at), 7);
+            assert_eq!(abc[at], 0x08);
+            at += 1;
+            let _ = read_u30(&abc, &mut at);
+            assert_eq!(read_u30(&abc, &mut at), 0);
+            let _ = read_u30(&abc, &mut at);
+            assert_eq!(read_u30(&abc, &mut at), 0);
+        }
+        for _ in 0..class_count {
+            let _ = read_u30(&abc, &mut at);
+            assert_eq!(read_u30(&abc, &mut at), 0);
+        }
+        let script_count = read_u30(&abc, &mut at);
+        assert_eq!(script_count, 2);
+        for _ in 0..script_count {
+            let _ = read_u30(&abc, &mut at);
+            assert_eq!(read_u30(&abc, &mut at), 1);
+            let _ = read_u30(&abc, &mut at);
+            assert_eq!(abc[at], 4);
+            at += 1;
+            assert_eq!(read_u30(&abc, &mut at), 0);
+            let _ = read_u30(&abc, &mut at);
+        }
+        let body_count = read_u30(&abc, &mut at);
+        assert_eq!(body_count, 6);
+        for _ in 0..body_count {
+            let _ = read_u30(&abc, &mut at);
+            let _ = read_u30(&abc, &mut at);
+            let _ = read_u30(&abc, &mut at);
+            let _ = read_u30(&abc, &mut at);
+            let _ = read_u30(&abc, &mut at);
+            let code_len = read_u30(&abc, &mut at) as usize;
+            at += code_len;
+            assert_eq!(read_u30(&abc, &mut at), 0);
+            assert_eq!(read_u30(&abc, &mut at), 0);
+        }
+        assert_eq!(at, abc.len(), "entire ABC stream must parse cleanly with zero leftover bytes");
     }
 }
