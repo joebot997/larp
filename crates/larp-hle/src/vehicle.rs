@@ -169,6 +169,18 @@ pub enum Seat {
     Passenger,
 }
 
+/// Sub-category of the vehicle the local player occupies, read from `CVehicleModelInfo + 0x1dc`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VehicleKind {
+    #[default]
+    None,
+    CarOrLand,
+    Motorcycle,
+    Bicycle,
+    Boat,
+    Aircraft,
+}
+
 fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
@@ -191,7 +203,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let driving = mouse::keyboard_driving_wanted();
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
-    if !driving && !hook_auto_center {
+    let mnk = mouse::mnk_enabled();
+    if !mnk && !driving && !hook_auto_center {
         return;
     }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
@@ -346,41 +359,84 @@ fn in_play(base: usize) -> bool {
     }
 }
 
-/// Where the local player sits: none on foot, out of play, or when neither
-/// feature is on.
-pub fn seat() -> Seat {
-    static LAST: AtomicU8 = AtomicU8::new(0);
+/// Whether the title is currently in the frontend, pause menu, or without a local player.
+pub fn is_menu_or_paused() -> bool {
     let base = BASE.load(Ordering::Acquire);
-    let seat = if base == 0 || !in_play(base) {
-        Seat::None
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `.data` globals of the 1.0.2.1 image.
+    unsafe {
+        *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+    }
+}
+
+/// Where the local player sits and the vehicle sub-type (`None` on foot, out of play, or
+/// when neither feature is on).
+pub fn seat_and_kind() -> (Seat, VehicleKind) {
+    static LAST_SEAT: AtomicU8 = AtomicU8::new(0);
+    static LAST_KIND: AtomicU8 = AtomicU8::new(0);
+    static LAST_VTYPE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+    let base = BASE.load(Ordering::Acquire);
+    let (seat, kind, veh_type) = if base == 0 || !in_play(base) {
+        (Seat::None, VehicleKind::None, None)
     } else {
         // SAFETY: the 1.0.2.1 image's local player, then its entity state,
         // each pointer checked before it is read through.
         unsafe {
             let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
             if !ptr_ok(player) {
-                Seat::None
+                (Seat::None, VehicleKind::None, None)
             } else {
                 let handle = ((player + 0x9c) as *const u32).read_unaligned();
                 match vehicle_ped_is_in(base, player, handle) {
-                    None => Seat::None,
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
-                            Seat::AircraftPilot
+                    None => (Seat::None, VehicleKind::None, None),
+                    Some(veh) => {
+                        let vt = vehicle_type_of(veh);
+                        let kind = match vt {
+                            Some(t) if t <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> t) & 1 != 0 => {
+                                VehicleKind::Aircraft
+                            }
+                            Some(7) => VehicleKind::Motorcycle,
+                            Some(8) => VehicleKind::Bicycle,
+                            Some(9 | 10) => VehicleKind::Boat,
+                            _ => VehicleKind::CarOrLand,
+                        };
+                        let seat = if is_driver_of(base, veh, player) {
+                            if kind == VehicleKind::Aircraft {
+                                Seat::AircraftPilot
+                            } else {
+                                Seat::Driver
+                            }
                         } else {
-                            Seat::Driver
-                        }
+                            Seat::Passenger
+                        };
+                        (seat, kind, vt)
                     }
-                    Some(_) => Seat::Passenger,
                 }
             }
         }
     };
-    let code = seat as u8;
-    if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?seat, "vehicle controls: seat changed");
+    let s_code = seat as u8;
+    let k_code = kind as u8;
+    let vt_code = veh_type.unwrap_or(u32::MAX);
+    let seat_changed = LAST_SEAT.swap(s_code, Ordering::Relaxed) != s_code;
+    let kind_changed = LAST_KIND.swap(k_code, Ordering::Relaxed) != k_code;
+    let vt_changed = LAST_VTYPE.swap(vt_code, Ordering::Relaxed) != vt_code;
+    if seat_changed || kind_changed || vt_changed {
+        tracing::debug!(?seat, ?kind, veh_type, "vehicle controls: state changed");
     }
-    seat
+    (seat, kind)
+}
+
+/// Where the local player sits: none on foot, out of play, or when neither
+/// feature is on.
+pub fn seat() -> Seat {
+    seat_and_kind().0
 }
 
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
@@ -601,10 +657,10 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
 
 /// # Safety
 /// `veh` may be any value.
-unsafe fn is_aircraft(veh: u64) -> bool {
+unsafe fn vehicle_type_of(veh: u64) -> Option<u32> {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
-        return false;
+        return None;
     }
     // SAFETY: the vehicle's model info, pointer-checked.
     unsafe {
@@ -612,10 +668,9 @@ unsafe fn is_aircraft(veh: u64) -> bool {
         if !ptr_ok(model_info)
             || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
         {
-            return false;
+            return None;
         }
-        let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
-        veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+        Some(((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned())
     }
 }
 
