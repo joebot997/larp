@@ -777,6 +777,11 @@ impl Shader {
                 }
             }
         }
+        let sink = super::shader_sink();
+        let pixel = self.pixel && self.threads.is_none() && self.geometry.is_none();
+        if sink == 2 || (sink != 0 && self.mesh.is_some()) || (sink == 3 && pixel) {
+            self.m.sink();
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
